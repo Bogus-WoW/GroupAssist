@@ -7,7 +7,9 @@
 --
 -- While you tank:
 --   * your healer drinking: big green line with their mana %, always on top;
---     healer under 40% mana out of combat: red line; others drinking: grey
+--     healer under 40% mana out of combat: red line; others drinking: grey.
+--     In a raid: a green line per drinking healer (Healer role) and one grey
+--     "Drinking: ..." line for everyone else (8 names, then "+N more")
 --   * loose mobs: red "!!" + outline on a mob attacking someone else, orange
 --     "!" + outline when someone is about to pull a mob off you
 --
@@ -537,12 +539,71 @@ local function ManaPct(unit)
 	if cur and max and max > 0 then return math.floor(cur / max * 100) end
 end
 
+local function InRaid() return IsInRaid and IsInRaid() and true or false end
+
+-- everyone in your group except you
+local function OtherUnits()
+	local units = {}
+	if InRaid() then
+		for i = 1, 40 do
+			local u = "raid" .. i
+			if UnitExists(u) and not UnitIsUnit(u, "player") then units[#units + 1] = u end
+		end
+	else
+		for i = 1, 4 do
+			local u = "party" .. i
+			if UnitExists(u) then units[#units + 1] = u end
+		end
+	end
+	return units
+end
+
+local RAID_NAMES = 8 -- names on the raid "Drinking:" line before "+N more"
+
+-- Raid version: a green line per healer (Healer role) who's drinking, then
+-- one grey line naming everyone else who's drinking.
+local function UpdateRaidAlerts()
+	local tops, others = {}, {}
+	for _, u in ipairs(OtherUnits()) do
+		if not UnitIsDeadOrGhost(u) and UnitDrinking(u) then
+			local name = Plain(UnitName(u)) or u
+			local isHealer = (db.healer and db.healer ~= "auto" and name == db.healer)
+				or (UnitGroupRolesAssigned and UnitGroupRolesAssigned(u) == "HEALER")
+			if isHealer then
+				local pct = ManaPct(u)
+				tops[#tops + 1] = pct and ("|cff40ff40HEALER %s is drinking (%d%%)|r"):format(name, pct)
+					or ("|cff40ff40HEALER %s is drinking|r"):format(name)
+			else
+				others[#others + 1] = name
+			end
+		end
+	end
+	local top = #tops > 0 and table.concat(tops, "\n") or nil
+	local line = ""
+	if #others > 0 then
+		local shown = {}
+		for i = 1, math.min(#others, RAID_NAMES) do shown[i] = others[i] end
+		line = "|cffaaaaaaDrinking: " .. table.concat(shown, ", ")
+			.. (#others > RAID_NAMES and (" (+" .. (#others - RAID_NAMES) .. " more)") or "") .. "|r"
+	end
+	healerAlert:SetText(top or "")
+	healerAlert:SetShown(top ~= nil)
+	alert:ClearAllPoints()
+	if top then
+		alert:SetPoint("TOPLEFT", healerAlert, "BOTTOMLEFT", 0, -2)
+	else
+		alert:SetPoint("TOPLEFT", bar, "BOTTOMLEFT", 0, -4)
+	end
+	alert:SetText(line)
+end
+
 local function UpdateAlerts()
 	if not alert then return end
 	if not ns.Tanking() then
 		healerAlert:SetText(""); healerAlert:Hide(); alert:SetText("")
 		return
 	end
+	if InRaid() then return UpdateRaidAlerts() end
 	local healer = FindHealer()
 	if healer and UnitIsDeadOrGhost(healer) then healer = nil end
 
@@ -853,6 +914,14 @@ end
 
 function M.FastTick() UpdateLoose() end
 
+-- raid auras and mana change constantly: redraw the lines at most twice a second
+local alertsQueued = false
+local function QueueAlerts()
+	if alertsQueued then return end
+	alertsQueued = true
+	C_Timer.After(0.5, function() alertsQueued = false; UpdateAlerts() end)
+end
+
 function M.OnEvent(event, a)
 	if not bar then return end
 	if event == "BAG_UPDATE_DELAYED" then
@@ -860,9 +929,12 @@ function M.OnEvent(event, a)
 	elseif event == "SPELLS_CHANGED" then
 		Update()
 	elseif event == "UNIT_AURA" then
-		if a == "player" then Update() elseif a and a:find("^party") then UpdateAlerts() end
+		if a == "player" then Update()
+		elseif a and a:find("^party") and not InRaid() then UpdateAlerts()
+		elseif a and a:find("^raid") then QueueAlerts() end
 	elseif event == "UNIT_POWER_UPDATE" then
-		if a and a:find("^party") then UpdateAlerts() end
+		if a and a:find("^party") and not InRaid() then UpdateAlerts()
+		elseif a and a:find("^raid") then QueueAlerts() end
 	elseif event == "GROUP_ROSTER_UPDATE" then
 		UpdateAlerts(); Update()
 	elseif event == "PLAYER_REGEN_ENABLED" or event == "UNIT_INVENTORY_CHANGED" or event == "PLAYER_EQUIPMENT_CHANGED"

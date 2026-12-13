@@ -2,7 +2,7 @@
 ## Title: GroupAssist
 ## Notes: Tank and healer helpers in one: buff bars, regen timer, drinking and aggro call-outs, loose-mob marks, tank focus. Replaces TankAssist and HealAssist.
 ## Author: Adam
-## Version: 1.0.1
+## Version: 1.1.2
 ## SavedVariables: GroupAssistDB
 ## SavedVariablesPerCharacter: GroupAssistChar
 

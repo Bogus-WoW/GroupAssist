@@ -9,10 +9,12 @@
 --       Mage:    Arcane Intellect on mana users
 --       Paladin: one Blessing each, picked by class; right-click to choose
 --   * Mana regen countdown after you spend mana (the five second rule)
---   * Drinking call-out in party chat when you sit down to drink
+--   * Drinking call-out in party chat when you sit down to drink (not in raids)
+--   * Raids: the buff bar covers the whole raid, and everyone with the Tank
+--     role counts as a tank (Thorns, tank Blessings)
 --   * Focus the tank: a "Focus: <tank>" button in dungeons
 --     (/click GroupAssistFocusButton to bind it)
---   * "Aggro on me!" in party chat, while you heal
+--   * "Aggro on me!" in party chat, while you heal (not in raids)
 --
 -- /ha tank <name> | auto, /ha drink on|off, /ha drinkmsg <text>,
 -- /ha aggro on|off, /ha aggrocheck, /ha shadowprot on|off, /ha unskip
@@ -60,6 +62,21 @@ local function UnitBuffs(unit)
 	return out
 end
 
+-- Is this buff on the unit? First from the list UnitBuffs read; if the game
+-- hid the names (other players' auras in instances), ask it directly by
+-- spell name. Returns the buff info or nil.
+local function FindBuff(unit, buffs, spell)
+	if buffs[spell] then return buffs[spell] end
+	if not (C_UnitAuras and C_UnitAuras.GetAuraDataBySpellName) then return nil end
+	local ok, a = pcall(C_UnitAuras.GetAuraDataBySpellName, unit, spell, "HELPFUL")
+	if not ok or not a then return nil end
+	local exp, now = Plain(a.expirationTime), GetTime()
+	local src = Plain(a.sourceUnit)
+	local mine
+	if src ~= nil then mine = (src == "player") end
+	return { mine = mine, left = (exp and exp > 0) and (exp - now) or nil, duration = Plain(a.duration), byName = true }
+end
+
 local known = ns.known
 local SpellIcon = ns.SpellIcon
 
@@ -78,9 +95,16 @@ end
 -- Group and tank
 --------------------------------------------------------------------------
 
+local function InRaid() return IsInRaid and Call(IsInRaid) and true or false end
+
 local function GroupUnits()
 	local units = { "player" }
-	if not IsInRaid() then
+	if InRaid() then
+		for i = 1, 40 do
+			local u = "raid" .. i
+			if UnitExists(u) and not Call(UnitIsUnit, u, "player") then units[#units + 1] = u end
+		end
+	else
 		for i = 1, 4 do
 			if UnitExists("party" .. i) then units[#units + 1] = "party" .. i end
 		end
@@ -117,6 +141,18 @@ end
 local function BuffTank()
 	if ns.Tanking() then return "player" end
 	return FindTank()
+end
+
+-- Is this unit a tank for buffing? In a raid: anyone with the Tank role
+-- (several tanks all get Thorns and a tank Blessing), plus you if you tank.
+-- In a party: the one tank found as before.
+local function IsBuffTank(u, partyTank)
+	if InRaid() then
+		if Call(UnitIsUnit, u, "player") then return ns.Tanking() and true or false end
+		if db.tank and db.tank ~= "auto" and Call(UnitName, u) == db.tank then return true end
+		return Call(UnitGroupRolesAssigned, u) == "TANK"
+	end
+	return partyTank and Call(UnitIsUnit, u, partyTank) and true or false
 end
 
 --------------------------------------------------------------------------
@@ -210,13 +246,13 @@ local function Needed()
 	local list = CLASS_BUFFS[myClass]
 	local out = {}
 	if not list then return out end
-	local tank = BuffTank()
+	local tank = (not InRaid()) and BuffTank() or nil
 	for _, u in ipairs(GroupUnits()) do
 		local name = Call(UnitName, u)
 		local _, class = UnitClass(u)
 		if name and not Call(UnitIsDeadOrGhost, u) and Call(UnitIsConnected, u) ~= false then
 			local buffs = UnitBuffs(u)
-			local isTank = tank and Call(UnitIsUnit, u, tank)
+			local isTank = IsBuffTank(u, tank)
 			for _, b in ipairs(list) do
 				local applies = b.who == "all" or (b.who == "mana" and MANA_CLASSES[class or ""])
 					or (b.who == "tank" and isTank)
@@ -228,15 +264,22 @@ local function Needed()
 							out[#out + 1] = { unit = u, name = name, class = class, spell = "Blessing of " .. t, key = b.key, why = why, blessing = t }
 						end
 					elseif known[b.spell] then
-						local have = buffs[b.spell]
+						local have = FindBuff(u, buffs, b.spell)
+						-- a group version (Gift of the Wild, Prayer of Fortitude,
+						-- Arcane Brilliance...) replaces the single one: if it's up
+						-- and not about to run out, this person is done, even if an
+						-- old single-target buff of yours is still ticking down
 						local covered = false
 						for _, s in ipairs(b.same or {}) do
-							if buffs[s] then covered = true end
+							local g = FindBuff(u, buffs, s)
+							if g and not (g.left and g.left < REFRESH_SHORT) then covered = true end
 						end
 						local why
-						if not have and not covered then
+						if covered then
+							why = nil
+						elseif not have then
 							why = "missing"
-						elseif have and have.mine ~= false and have.left and have.left < Threshold(have) then
+						elseif have.mine ~= false and have.left and have.left < Threshold(have) then
 							why = "expiring"
 						end
 						if why then
@@ -413,7 +456,7 @@ end
 
 --------------------------------------------------------------------------
 -- Drinking call-out: "Drinking" in party chat when you sit down to drink,
--- once per drink, out of combat, in a group. (No time estimate: this client
+-- once per drink, out of combat, in a party (never in a raid). (No time estimate: this client
 -- doesn't let addons read your current mana.)
 --------------------------------------------------------------------------
 
@@ -440,6 +483,7 @@ local function CheckDrink()
 	if drinking then return end
 	drinking = true
 	if InCombatLockdown() or not db.drink then return end
+	if InRaid() then return end -- nobody wants "Drinking" in raid chat
 	local ch = Channel()
 	local send = (C_ChatInfo and C_ChatInfo.SendChatMessage) or SendChatMessage
 	if ch and send then pcall(send, db.drinkMsg or "Drinking", ch) end
@@ -549,7 +593,7 @@ local aggroSince, aggroLastSent
 
 local function CheckAggro()
 	if not InCombatLockdown() then aggroLastSent = nil end -- a new fight starts fresh
-	if not (db.aggro and InCombatLockdown() and Healing()) then
+	if InRaid() or not (db.aggro and InCombatLockdown() and Healing()) then
 		aggroSince = nil
 		return
 	end
@@ -708,6 +752,7 @@ local function Help()
 		print("   Blessings picked by hand: " .. (#parts > 0 and table.concat(parts, ", ") or "none (right-click the icon to pick)"))
 	end
 	print("   /ha tank <name> | auto, /ha drink on | off, /ha drinkmsg <text>,")
+	print("   /ha buffs: what GroupAssist can read of your target's buffs (for bug reports)")
 	print("   /ha aggro on | off, /ha aggrocheck (mid-fight, if the aggro call-out stays quiet),")
 	print("   /ha shadowprot on | off, /ha unskip.  Focus key: macro /click GroupAssistFocusButton")
 end
@@ -736,6 +781,25 @@ function M.Slash(msg)
 		Print(("party chat will say: \"%s\""):format(db.drinkMsg or "Drinking"))
 	elseif cmd == "aggrocheck" then
 		AggroCheck()
+	elseif cmd == "buffs" then
+		-- what GroupAssist can read of your target's buffs (default: yourself)
+		local u = UnitExists("target") and "target" or "player"
+		local shown, hidden = {}, 0
+		for i = 1, 40 do
+			local ok, a = pcall(C_UnitAuras.GetAuraDataByIndex, u, i, "HELPFUL")
+			if not ok then Print("buff " .. i .. ": the game refused to read it"); break end
+			if not a then break end
+			local n = Plain(a.name)
+			if n then shown[#shown + 1] = n .. (Plain(a.spellId) and (" (" .. Plain(a.spellId) .. ")") or "")
+			else hidden = hidden + 1 end
+		end
+		Print(("buffs on %s: %s%s"):format(Call(UnitName, u) or u,
+			#shown > 0 and table.concat(shown, ", ") or "none readable",
+			hidden > 0 and (" | " .. hidden .. " with hidden names") or ""))
+		for _, sp in ipairs({ "Mark of the Wild", "Gift of the Wild" }) do
+			local okc, a = pcall(C_UnitAuras.GetAuraDataBySpellName, u, sp, "HELPFUL")
+			Print(("   lookup \"%s\": %s"):format(sp, not okc and "refused" or (a and "found" or "not found")))
+		end
 	elseif cmd == "aggro" then
 		db.aggro = rest:lower() ~= "off"
 		Print("\"Aggro on me!\" call-out " .. (db.aggro and "on (in a group, while healing)." or "off."))
@@ -775,6 +839,7 @@ end
 
 function M.FastTick() CheckAggro() end
 
+local raidQueued = false
 function M.OnEvent(event, a, b, c)
 	if not bar then return end
 	if event == "UNIT_SPELLCAST_SUCCEEDED" then
@@ -783,6 +848,17 @@ function M.OnEvent(event, a, b, c)
 		if a == "player" then CheckDrink() end
 		if a == "player" or (a and a:find("^party")) then
 			if not InCombatLockdown() then Update() else pending = true end
+		elseif a and a:find("^raid") then
+			-- 40 people's auras change all the time: update at most twice a second
+			if InCombatLockdown() then
+				pending = true
+			elseif not raidQueued then
+				raidQueued = true
+				C_Timer.After(0.5, function()
+					raidQueued = false
+					if not InCombatLockdown() then Update() else pending = true end
+				end)
+			end
 		end
 	elseif event == "SPELLS_CHANGED" then
 		Update()
